@@ -107,7 +107,7 @@ TEST_F(TestQSignalWaiter, SignalWithParameters) {
     // Проверяем, что сигналы с параметрами работают
     QSignalWaiter waiter(obj, &TestObject::testSignalInt);
     
-    QTimer::singleShot(100, [this]() {
+    QTimer::singleShot(100, obj, [this]() {
         obj->emitSignalInt(42);
     });
     
@@ -131,6 +131,16 @@ TEST_F(TestQSignalWaiter, CancelWait) {
     
     bool result = waiter.wait(1000);
     EXPECT_FALSE(result);
+}
+
+TEST_F(TestQSignalWaiter, StringConstructor) {
+    // Строковый конструктор не должен выбираться шаблоном
+    QSignalWaiter waiter(obj, "testSignal()");
+
+    QTimer::singleShot(50, obj, &TestObject::emitSignal);
+
+    EXPECT_TRUE(waiter.wait(500));
+    EXPECT_EQ(waiter.capturedSignalSignature(), QByteArray("testSignal()"));
 }
 
 #include "test_qsignalwaiter.moc"
