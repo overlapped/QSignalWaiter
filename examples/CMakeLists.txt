@@ -11,3 +11,10 @@ foreach(example IN LISTS QSIGNALWAITER_EXAMPLES)
     target_link_libraries(${example} PRIVATE QSignalWaiter)
     qsignalwaiter_enable_warnings(${example})
 endforeach()
+
+# Корутинный пример требует C++20, поэтому линкуется с отдельной целью.
+if(TARGET QSignalWaiter::Coroutines)
+    add_executable(coroutine_example coroutine_example.cpp)
+    target_link_libraries(coroutine_example PRIVATE QSignalWaiter::Coroutines)
+    qsignalwaiter_enable_warnings(coroutine_example)
+endif()
