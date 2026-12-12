@@ -94,7 +94,7 @@ private:
             
             // Случайный сигнал
             int idx = rand() % 3;
-            QTimer::singleShot(1, [&e, idx]() {
+            QTimer::singleShot(1, &e, [&e, idx]() {
                 e.emitSignal(idx);
             });
             

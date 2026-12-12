@@ -100,7 +100,7 @@ int main(int argc, char *argv[]) {
     
     qDebug() << "Ожидаем сигнал progress с параметрами...";
     
-    QTimer::singleShot(100, [&pw]() {
+    QTimer::singleShot(100, &pw, [&pw]() {
         pw.emitProgress(50);
     });
     
@@ -116,7 +116,7 @@ int main(int argc, char *argv[]) {
     
     qDebug() << "Ожидаем сигнал customSignal с параметрами...";
     
-    QTimer::singleShot(100, [&lw]() {
+    QTimer::singleShot(100, &lw, [&lw]() {
         lw.emitSignal();
     });
     

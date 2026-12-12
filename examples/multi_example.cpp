@@ -116,7 +116,7 @@ int main(int argc, char *argv[]) {
     service5.startWithProgress(3);
     
     // Симулируем ошибку в сервисе-6 через 200мс
-    QTimer::singleShot(200, [&service6]() {
+    QTimer::singleShot(200, &service6, [&service6]() {
         service6.emitError("Connection failed");
     });
     
@@ -151,7 +151,7 @@ int main(int argc, char *argv[]) {
     
     QMultiSignalWaiter waiter5;
     int idx3 = waiter5.add(&service3, &Service::ready, "service3");
-    int idx4 = waiter5.add(&service4, &Service::ready, "service4");
+    waiter5.add(&service4, &Service::ready, "service4");
     
     qDebug() << "Всего сигналов:" << waiter5.count();
     

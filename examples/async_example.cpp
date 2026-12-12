@@ -64,7 +64,7 @@ public:
     void processWithError(bool fail = true) {
         if (fail) {
             qDebug() << "ErrorProneProcessor: Эмитируем ошибку...";
-            QTimer::singleShot(100, [this]() {
+            QTimer::singleShot(100, this, [this]() {
                 emit errorOccurred("Critical error in processing!");
             });
         } else {
@@ -91,7 +91,7 @@ private:
         m_currentStep++;
         qDebug() << "Шаг" << m_currentStep << "из 3";
         
-        QTimer::singleShot(100, [this]() {
+        QTimer::singleShot(100, this, [this]() {
             qDebug() << "Выполнен шаг" << m_currentStep;
             emit stepCompleted(m_currentStep);
             
