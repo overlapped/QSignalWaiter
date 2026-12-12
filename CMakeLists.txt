@@ -11,6 +11,7 @@ option(BUILD_SHARED_LIBS "Build shared libraries" ON)
 option(BUILD_TESTS "Build tests" OFF)
 option(BUILD_EXAMPLES "Build examples" OFF)
 option(ENABLE_CLANG_TIDY "Run clang-tidy during build" OFF)
+option(QSIGNALWAITER_ENABLE_COROUTINES "Install C++20 coroutine adapter" ON)
 
 if(ENABLE_CLANG_TIDY)
     find_program(CLANG_TIDY_EXECUTABLE NAMES clang-tidy)
@@ -71,6 +72,49 @@ set_target_properties(QSignalWaiter PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}
 )
+
+# Корутинный слой: заголовочная INTERFACE-цель на C++20.
+# Базовая библиотека остаётся на C++17, поэтому стандарт повышается только
+# для потребителей, которые явно линкуются с QSignalWaiter::Coroutines.
+if(QSIGNALWAITER_ENABLE_COROUTINES)
+    if("cxx_std_20" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
+        add_library(QSignalWaiterCoroutines INTERFACE)
+        add_library(QSignalWaiter::Coroutines ALIAS QSignalWaiterCoroutines)
+
+        # В установленном пакете цель должна называться QSignalWaiter::Coroutines,
+        # как и её alias в дереве сборки.
+        set_target_properties(QSignalWaiterCoroutines PROPERTIES EXPORT_NAME Coroutines)
+
+        target_link_libraries(QSignalWaiterCoroutines
+            INTERFACE
+                QSignalWaiter
+        )
+
+        target_compile_features(QSignalWaiterCoroutines
+            INTERFACE
+                cxx_std_20
+        )
+
+        target_sources(QSignalWaiterCoroutines
+            INTERFACE
+                $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/qsignalcoroutine.h>
+                $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/qsignalcoroutine.h>
+        )
+
+        install(TARGETS QSignalWaiterCoroutines
+            EXPORT QSignalWaiterTargets
+        )
+
+        install(FILES
+            include/qsignalcoroutine.h
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+        )
+    else()
+        message(WARNING
+            "QSIGNALWAITER_ENABLE_COROUTINES: компилятор не поддерживает C++20, "
+            "цель QSignalWaiter::Coroutines не создана")
+    endif()
+endif()
 
 install(TARGETS QSignalWaiter
     EXPORT QSignalWaiterTargets
