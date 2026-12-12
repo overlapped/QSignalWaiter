@@ -10,6 +10,17 @@ find_package(Qt6 REQUIRED COMPONENTS Core)
 option(BUILD_SHARED_LIBS "Build shared libraries" ON)
 option(BUILD_TESTS "Build tests" OFF)
 option(BUILD_EXAMPLES "Build examples" OFF)
+option(ENABLE_CLANG_TIDY "Run clang-tidy during build" OFF)
+
+if(ENABLE_CLANG_TIDY)
+    find_program(CLANG_TIDY_EXECUTABLE NAMES clang-tidy)
+
+    if(CLANG_TIDY_EXECUTABLE)
+        set(CMAKE_CXX_CLANG_TIDY "${CLANG_TIDY_EXECUTABLE}")
+    else()
+        message(WARNING "ENABLE_CLANG_TIDY requested, but clang-tidy was not found")
+    endif()
+endif()
 
 include(GNUInstallDirs)
 
@@ -99,6 +110,34 @@ install(EXPORT QSignalWaiterTargets
     NAMESPACE QSignalWaiter::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/QSignalWaiter
 )
+
+# Вспомогательные цели для локальной разработки.
+find_program(CLANG_FORMAT_EXECUTABLE NAMES clang-format)
+if(CLANG_FORMAT_EXECUTABLE)
+    file(GLOB_RECURSE QSIGNALWAITER_FORMAT_SOURCES
+        CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/*.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cpp
+    )
+
+    add_custom_target(format
+        COMMAND ${CLANG_FORMAT_EXECUTABLE} -i ${QSIGNALWAITER_FORMAT_SOURCES}
+        COMMENT "Форматирование исходников clang-format"
+        VERBATIM
+    )
+endif()
+
+find_program(DOXYGEN_EXECUTABLE NAMES doxygen)
+if(DOXYGEN_EXECUTABLE)
+    add_custom_target(docs
+        COMMAND ${DOXYGEN_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        COMMENT "Генерация документации Doxygen"
+        VERBATIM
+    )
+endif()
 
 if(BUILD_TESTS)
     enable_testing()
