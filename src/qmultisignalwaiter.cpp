@@ -1,8 +1,9 @@
 #include <QCoreApplication>
 #include <QTimerEvent>
-#include <QThread>
 
 #include "qmultisignalwaiter.h"
+
+using QSignalWaiterPrivate::SignalHandler;
 
 QMultiSignalWaiter::QMultiSignalWaiter(QObject *parent)
     : QObject(parent)
@@ -17,20 +18,55 @@ QMultiSignalWaiter::~QMultiSignalWaiter()
 
 int QMultiSignalWaiter::add(const QObject *sender, const char *signal, const QString &name)
 {
-    int index = static_cast<int>(m_entries.size());
+    if (!sender || !signal) {
+        qWarning() << "QMultiSignalWaiter: invalid sender or signal";
+        return -1;
+    }
 
-    auto handler = std::make_shared<SignalHandler>(this, index);
-    handler->setParentWaiter(this);
+    const QByteArray normalized = QMetaObject::normalizedSignature(signal);
+    const int index = sender->metaObject()->indexOfSignal(normalized.constData());
 
-    auto conn = QObject::connect(sender, signal, handler.get(), SLOT(onSignal()));
+    if (index < 0) {
+        qWarning() << "QMultiSignalWaiter: signal not found:" << normalized;
+        return -1;
+    }
+
+    return addMethod(sender, sender->metaObject()->method(index), name);
+}
+
+int QMultiSignalWaiter::addMethod(const QObject *sender, const QMetaMethod &signal,
+                                  const QString &name)
+{
+    if (!sender || !signal.isValid()) {
+        qWarning() << "QMultiSignalWaiter: invalid sender or signal" << name;
+        return -1;
+    }
+
+    const int index = static_cast<int>(m_entries.size());
+    auto handler = std::make_unique<SignalHandler>(index);
+
+    const QMetaObject *handlerMeta = handler->metaObject();
+    const QMetaMethod handlerSlot = handlerMeta->method(handlerMeta->indexOfSlot("onSignal()"));
+
+    const auto connection = QObject::connect(sender, signal, handler.get(), handlerSlot);
+    if (!connection) {
+        qWarning() << "QMultiSignalWaiter: failed to connect to signal" << name;
+        return -1;
+    }
+
+    QObject::connect(sender, &QObject::destroyed, handler.get(),
+                     &SignalHandler::onSenderDestroyed);
+    QObject::connect(handler.get(), &SignalHandler::triggered,
+                     this, &QMultiSignalWaiter::onSignalReceived);
+    QObject::connect(handler.get(), &SignalHandler::senderDestroyed,
+                     this, &QMultiSignalWaiter::onSenderDestroyed);
 
     Entry entry;
-    entry.handler = handler;
-    entry.connection = conn;
+    entry.handler = std::move(handler);
+    entry.connection = connection;
     entry.name = name;
-    entry.index = index;
     entry.sender = sender;
-    entry.triggered.storeRelaxed(0);
+    entry.triggered = false;
 
     m_entries.push_back(std::move(entry));
     return index;
@@ -38,111 +74,94 @@ int QMultiSignalWaiter::add(const QObject *sender, const char *signal, const QSt
 
 void QMultiSignalWaiter::remove(int index)
 {
-    if (index < 0 || index >= static_cast<int>(m_entries.size()))
-    {
+    if (index < 0 || index >= static_cast<int>(m_entries.size())) {
         return;
     }
 
     QObject::disconnect(m_entries[index].connection);
-
     m_entries.erase(m_entries.begin() + index);
 
-    // Пересоздаем обработчики для всех оставшихся записей
-    // Это необходимо, так как индексы изменились
-    for (int i = 0; i < static_cast<int>(m_entries.size()); ++i)
-    {
-        auto &entry = m_entries[i];
-
-        // Создаем новый обработчик с правильным индексом
-        auto newHandler = std::make_shared<SignalHandler>(this, i);
-        newHandler->setParentWaiter(this);
-
-        // Переподключаем сигнал
-        // Нам нужно переподключить, так как старый handler имеет неправильный индекс
-        // Для этого используем сохраненный sender и имя сигнала
-
-        // К сожалению, мы не сохранили сигнатуру для строкового синтаксиса
-        // Поэтому просто обновляем индекс в существующем handler через setIndex
-        // и переподключаем сигнал с новым handler'ом
-
-        // Более простой подход: обновляем индекс в существующем handler
-        if (entry.handler)
-        {
-            entry.handler->setIndex(i);
+    // После удаления индексы оставшихся записей меняются — обновляем
+    // обработчики, чтобы уведомления приходили с актуальной позицией.
+    for (int i = 0; i < static_cast<int>(m_entries.size()); ++i) {
+        if (m_entries[i].handler) {
+            m_entries[i].handler->setIndex(i);
         }
-
-        // Обновляем индекс в структуре
-        entry.index = i;
     }
 }
 
 void QMultiSignalWaiter::clear()
 {
-    for (auto &entry : m_entries)
-    {
+    for (auto &entry : m_entries) {
         QObject::disconnect(entry.connection);
     }
 
     m_entries.clear();
     m_capturedIndex = -1;
-    resetState();
+    m_completed = false;
 }
 
 int QMultiSignalWaiter::wait(int msec, QEventLoop::ProcessEventsFlags flags)
 {
-    if (m_waiting)
-    {
+    if (m_waiting) {
         qWarning() << "QMultiSignalWaiter::wait() called reentrantly";
         return -1;
     }
 
-    if (m_entries.empty())
-    {
+    if (m_entries.empty()) {
         qWarning() << "QMultiSignalWaiter: no signals registered";
         return -1;
     }
 
-    resetState();
     m_capturedIndex = -1;
-    m_flags = flags;
-    d_ptr->timeoutMs = msec;
+    m_completed = false;
     d_ptr->startTime = std::chrono::steady_clock::now();
     d_ptr->elapsed = std::chrono::milliseconds{0};
 
-    // Проверяем, не были ли уже получены сигналы
-    for (int i = 0; i < static_cast<int>(m_entries.size()); ++i)
-    {
-        if (m_entries[i].triggered.loadRelaxed() != 0)
-        {
-            m_capturedIndex = i;
-            m_completed = true;
-            return i;
+    // Некоторые отправители могли быть уничтожены до начала ожидания.
+    for (const auto &entry : m_entries) {
+        if (entry.sender.isNull()) {
+            qWarning() << "QMultiSignalWaiter: sender already destroyed";
+            return -1;
         }
     }
 
-    if (msec > 0)
-    {
+    // Сигнал мог прийти до вызова wait() — забираем его без блокировки.
+    if (captureTriggered()) {
+        d_ptr->updateElapsedTime();
+        clearTriggered();
+        return m_capturedIndex;
+    }
+
+    if (msec == 0) {
+        // Проверка без ожидания: обрабатываем уже накопившиеся события.
+        QCoreApplication::processEvents(flags);
+        captureTriggered();
+        d_ptr->updateElapsedTime();
+        clearTriggered();
+        return m_capturedIndex;
+    }
+
+    if (msec > 0) {
         d_ptr->timerId = startTimer(msec);
 
-        if (!d_ptr->timerId)
-        {
+        if (!d_ptr->timerId) {
             qWarning() << "QMultiSignalWaiter: failed to start timer";
             return -1;
         }
     }
 
-    flags |= QEventLoop::WaitForMoreEvents;
-
+    QEventLoop loop;
+    d_ptr->loop = &loop;
     m_waiting = true;
 
-    while (!isCompleted())
-    {
-        processEvents(flags);
-    }
+    loop.exec(flags);
 
     d_ptr->updateElapsedTime();
     d_ptr->stopTimer(this);
+    d_ptr->loop = nullptr;
     m_waiting = false;
+    clearTriggered();
 
     return m_capturedIndex;
 }
@@ -159,8 +178,7 @@ int QMultiSignalWaiter::capturedIndex() const noexcept
 
 QString QMultiSignalWaiter::capturedName() const noexcept
 {
-    if (m_capturedIndex >= 0 && m_capturedIndex < static_cast<int>(m_entries.size()))
-    {
+    if (m_capturedIndex >= 0 && m_capturedIndex < static_cast<int>(m_entries.size())) {
         return m_entries[m_capturedIndex].name;
     }
 
@@ -179,82 +197,86 @@ bool QMultiSignalWaiter::isWaiting() const noexcept
 
 void QMultiSignalWaiter::cancelWait()
 {
-    if (!m_waiting)
-    {
+    if (!m_waiting) {
         return;
     }
 
     m_completed = true;
     d_ptr->stopTimer(this);
+
+    if (d_ptr->loop) {
+        d_ptr->loop->quit();
+    }
 }
 
 void QMultiSignalWaiter::onSignalReceived(int index)
 {
-    // Проверяем, что индекс валидный
-    if (index >= 0 && index < static_cast<int>(m_entries.size()))
-    {
-        // Устанавливаем флаг
-        m_entries[index].triggered.storeRelaxed(1);
-
-        // Если мы ждем, завершаем ожидание
-        if (m_waiting && !m_completed)
-        {
-            m_capturedIndex = index;
-            m_completed = true;
-            d_ptr->stopTimer(this);
-        }
-    }
-    else
-    {
+    if (index < 0 || index >= static_cast<int>(m_entries.size())) {
         // Индекс невалидный - возможно, обработчик от удаленного сигнала
         qWarning() << "QMultiSignalWaiter: invalid signal index" << index;
+        return;
+    }
+
+    m_entries[index].triggered = true;
+
+    if (m_waiting && !m_completed) {
+        m_capturedIndex = index;
+        m_completed = true;
+        d_ptr->stopTimer(this);
+
+        if (d_ptr->loop) {
+            d_ptr->loop->quit();
+        }
     }
 }
 
-void QMultiSignalWaiter::resetState()
+void QMultiSignalWaiter::onSenderDestroyed(int index)
 {
-    m_completed = false;
-    m_capturedIndex = -1;
+    if (index < 0 || index >= static_cast<int>(m_entries.size())) {
+        qWarning() << "QMultiSignalWaiter: invalid signal index" << index;
+        return;
+    }
+
+    m_entries[index].sender.clear();
+
+    if (m_waiting && !m_completed) {
+        m_completed = true;
+        d_ptr->stopTimer(this);
+
+        if (d_ptr->loop) {
+            d_ptr->loop->quit();
+        }
+    }
 }
 
-bool QMultiSignalWaiter::isCompleted() const noexcept
+bool QMultiSignalWaiter::captureTriggered()
 {
-    return m_completed;
-}
-
-void QMultiSignalWaiter::processEvents(QEventLoop::ProcessEventsFlags flags)
-{
-    QCoreApplication::processEvents(flags);
-
-    // Проверяем, не сработал ли какой-то сигнал
-    for (int i = 0; i < static_cast<int>(m_entries.size()); ++i)
-    {
-        if (m_entries[i].triggered.loadRelaxed() != 0)
-        {
+    for (int i = 0; i < static_cast<int>(m_entries.size()); ++i) {
+        if (m_entries[i].triggered) {
             m_capturedIndex = i;
             m_completed = true;
-            d_ptr->stopTimer(this);
-            break;
-        }
-
-        if (m_entries[i].sender.isNull())
-        {
-            m_completed = true;
-            break;
+            return true;
         }
     }
 
-    if (!isCompleted())
-    {
-        QThread::msleep(1);
+    return false;
+}
+
+void QMultiSignalWaiter::clearTriggered()
+{
+    for (auto &entry : m_entries) {
+        entry.triggered = false;
     }
 }
 
 void QMultiSignalWaiter::timerEvent(QTimerEvent *event)
 {
-    if (event->timerId() == d_ptr->timerId)
-    {
+    if (event->timerId() == d_ptr->timerId) {
         m_completed = true;
         d_ptr->stopTimer(this);
+
+        if (d_ptr->loop) {
+            d_ptr->loop->quit();
+        }
     }
 }

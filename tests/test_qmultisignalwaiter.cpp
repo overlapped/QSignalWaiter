@@ -4,6 +4,8 @@
 #include <QTimer>
 #include <QCoreApplication>
 
+#include <chrono>
+
 class TestMultiObject : public QObject {
     Q_OBJECT
 public:
@@ -49,7 +51,7 @@ protected:
 TEST_F(TestQMultiSignalWaiter, WaitForAnySignal) {
     QMultiSignalWaiter waiter;
     int idx1 = waiter.add(obj1, &TestMultiObject::signal1, "signal1");
-    int idx2 = waiter.add(obj2, &TestMultiObject::signal2, "signal2");
+    waiter.add(obj2, &TestMultiObject::signal2, "signal2");
     
     QTimer::singleShot(100, obj1, &TestMultiObject::emitSignal1);
     
@@ -97,7 +99,7 @@ TEST_F(TestQMultiSignalWaiter, Clear) {
 TEST_F(TestQMultiSignalWaiter, Remove) {
     QMultiSignalWaiter waiter;
     int idx1 = waiter.add(obj1, &TestMultiObject::signal1, "signal1");
-    int idx2 = waiter.add(obj2, &TestMultiObject::signal2, "signal2");
+    waiter.add(obj2, &TestMultiObject::signal2, "signal2");
 
     EXPECT_EQ(waiter.count(), 2);
 
@@ -141,7 +143,7 @@ TEST_F(TestQMultiSignalWaiter, RemoveAll) {
 TEST_F(TestQMultiSignalWaiter, RemoveAndAdd) {
     QMultiSignalWaiter waiter;
     int idx1 = waiter.add(obj1, &TestMultiObject::signal1, "signal1");
-    int idx2 = waiter.add(obj2, &TestMultiObject::signal2, "signal2");
+    waiter.add(obj2, &TestMultiObject::signal2, "signal2");
     
     EXPECT_EQ(waiter.count(), 2);
     
@@ -151,6 +153,7 @@ TEST_F(TestQMultiSignalWaiter, RemoveAndAdd) {
     
     // Добавляем новый сигнал
     int idx3 = waiter.add(obj1, &TestMultiObject::signal1, "signal1_new");
+    EXPECT_EQ(idx3, 1);
     EXPECT_EQ(waiter.count(), 2);
     
     // Проверяем, что добавленный сигнал работает
@@ -187,6 +190,38 @@ TEST_F(TestQMultiSignalWaiter, CancelWait) {
     
     int result = waiter.wait(1000);
     EXPECT_EQ(result, -1);
+}
+
+TEST_F(TestQMultiSignalWaiter, ReuseWaiter) {
+    // Повторный wait() не должен возвращать результат предыдущего ожидания
+    QMultiSignalWaiter waiter;
+    const int idx1 = waiter.add(obj1, &TestMultiObject::signal1, "signal1");
+    const int idx2 = waiter.add(obj2, &TestMultiObject::signal2, "signal2");
+
+    QTimer::singleShot(50, obj1, &TestMultiObject::emitSignal1);
+    EXPECT_EQ(waiter.wait(500), idx1);
+
+    QTimer::singleShot(50, obj2, &TestMultiObject::emitSignal2);
+    EXPECT_EQ(waiter.wait(500), idx2);
+}
+
+TEST_F(TestQMultiSignalWaiter, ZeroTimeoutIsNonBlocking) {
+    QMultiSignalWaiter waiter;
+    waiter.add(obj1, &TestMultiObject::signal1, "signal1");
+
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(waiter.wait(0), -1);
+
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 500);
+}
+
+TEST_F(TestQMultiSignalWaiter, StringAdd) {
+    QMultiSignalWaiter waiter;
+    EXPECT_EQ(waiter.add(obj1, "signal1()", "signal1"), 0);
+
+    QTimer::singleShot(50, obj1, &TestMultiObject::emitSignal1);
+    EXPECT_EQ(waiter.wait(500), 0);
 }
 
 #include "test_qmultisignalwaiter.moc"

@@ -2,71 +2,123 @@
 #define QMULTISIGNALWAITER_H
 
 #include "qsignalwaiter.h"
-#include <vector>
-#include <memory>
-#include <QPointer>
-#include <QAtomicInt>
 
-// Вспомогательный класс для обработки сигналов
-class SignalHandler : public QObject
+#include <QDebug>
+#include <QEventLoop>
+#include <QMetaMethod>
+#include <QObject>
+#include <QPointer>
+
+#include <chrono>
+#include <memory>
+#include <type_traits>
+#include <vector>
+
+namespace QSignalWaiterPrivate {
+
+/**
+ * @brief Внутренний обработчик одного подключенного сигнала.
+ *
+ * Хранит текущий индекс записи и пересылает уведомления в QMultiSignalWaiter.
+ * Индекс обновляется при удалении записей, поэтому обработчик всегда
+ * сообщает актуальную позицию.
+ */
+class QSIGNALWAITER_EXPORT SignalHandler : public QObject
 {
     Q_OBJECT
-public: SignalHandler(QObject *parent, int idx) : QObject(parent), m_index(idx) {}
 
-    void setParentWaiter(QObject *waiter) { m_waiter = waiter; }
-    void setIndex(int idx) {
-        m_index = idx;
+public:
+    /**
+     * @param index Начальный индекс записи в QMultiSignalWaiter.
+     * @param parent Родительский объект (обычно не используется).
+     */
+    explicit SignalHandler(int index, QObject *parent = nullptr)
+        : QObject(parent)
+        , m_index(index)
+    {
     }
-    int index() const { return m_index; }
+
+    void setIndex(int index) { m_index = index; }
+    int index() const noexcept { return m_index; }
+
+signals:
+    void triggered(int index);
+    void senderDestroyed(int index);
 
 public Q_SLOTS:
-    void onSignal() {
-        if (m_waiter) {
-            QMetaObject::invokeMethod(m_waiter, "onSignalReceived", Qt::QueuedConnection, Q_ARG(int, m_index));
-        }
-    }
+    void onSignal() { emit triggered(m_index); }
+    void onSenderDestroyed() { emit senderDestroyed(m_index); }
 
 private:
-    int m_index;
-    QPointer<QObject> m_waiter;
+    int m_index = -1;
 };
 
+} // namespace QSignalWaiterPrivate
+
+/**
+ * @brief Синхронно ожидает первый из группы сигналов или таймаут.
+ *
+ * Ожидание реализовано через QEventLoop::exec(), поэтому объект должен
+ * использоваться в потоке, в котором работает цикл обработки событий.
+ *
+ * @note Объект нельзя уничтожать, пока выполняется wait().
+ */
 class QSIGNALWAITER_EXPORT QMultiSignalWaiter : public QObject
 {
     Q_OBJECT
     Q_DISABLE_COPY(QMultiSignalWaiter)
 
 public:
-    QMultiSignalWaiter(QObject *parent = nullptr);
+    explicit QMultiSignalWaiter(QObject *parent = nullptr);
     ~QMultiSignalWaiter() override;
 
-    template<typename Sender, typename Signal>
-    int add(Sender *sender, Signal signal, const QString &name = QString()) {
-        static_assert(std::is_member_function_pointer_v<Signal>, "Signal must be a member function pointer");
+    /**
+     * @brief Добавляет сигнал в группу ожидания.
+     * @tparam Sender Класс-отправитель, наследник QObject.
+     * @tparam Signal Тип указателя на функцию-член (сигнал).
+     * @param sender Отправитель сигнала; должен быть жив на момент вызова.
+     * @param signal Указатель на сигнал, например &Worker::finished.
+     * @param name Произвольное имя для идентификации сигнала.
+     * @return Индекс записи или -1 при ошибке.
+     */
+    template<typename Sender, typename Signal,
+             std::enable_if_t<std::is_member_function_pointer_v<Signal>, bool> = true>
+    int add(Sender *sender, Signal signal, const QString &name = QString())
+    {
+        static_assert(std::is_member_function_pointer_v<Signal>,
+                      "Signal must be a member function pointer");
 
-        int index = static_cast<int>(m_entries.size());
+        if (!sender) {
+            qWarning() << "QMultiSignalWaiter: sender is null";
+            return -1;
+        }
 
-        auto handler = std::make_shared<SignalHandler>(this, index);
-        handler->setParentWaiter(this);
-
-        auto conn = QObject::connect(sender, signal, handler.get(), &SignalHandler::onSignal);
-
-        Entry entry;
-        entry.handler = handler;
-        entry.connection = conn;
-        entry.name = name;
-        entry.index = index;
-        entry.sender = sender;
-        entry.triggered.storeRelaxed(0);
-
-        m_entries.push_back(std::move(entry));
-        return index;
+        return addMethod(sender, QMetaMethod::fromSignal(signal), name);
     }
 
+    /**
+     * @brief Добавляет сигнал по строковой сигнатуре (SIGNAL-стиль).
+     * @param sender Отправитель сигнала.
+     * @param signal Сигнатура сигнала, например "finished()".
+     * @param name Произвольное имя для идентификации сигнала.
+     * @return Индекс записи или -1 при ошибке.
+     */
     int add(const QObject *sender, const char *signal, const QString &name = QString());
+
+    /**
+     * @brief Удаляет запись по индексу; индексы оставшихся записей сдвигаются.
+     */
     void remove(int index);
+
+    /// @brief Удаляет все записи.
     void clear();
 
+    /**
+     * @brief Запускает цикл ожидания любого из сигналов.
+     * @param msec Таймаут в миллисекундах: -1 — без таймаута, 0 — проверить без ожидания.
+     * @param flags Флаги обработки событий.
+     * @return Индекс сработавшей записи или -1 при таймауте/отмене/ошибке.
+     */
     int wait(int msec = -1, QEventLoop::ProcessEventsFlags flags = QEventLoop::AllEvents);
 
     bool hasCapturedSignal() const noexcept;
@@ -78,6 +130,7 @@ public:
 public Q_SLOTS:
     void cancelWait();
     void onSignalReceived(int index);
+    void onSenderDestroyed(int index);
 
 protected:
     void timerEvent(QTimerEvent *event) override;
@@ -85,20 +138,20 @@ protected:
 private:
     struct Entry
     {
-        std::shared_ptr<SignalHandler> handler;
+        std::unique_ptr<QSignalWaiterPrivate::SignalHandler> handler;
         QMetaObject::Connection connection;
         QString name;
-        int index = -1;
         QPointer<const QObject> sender;
-        QAtomicInt triggered{0};
+        bool triggered = false;
     };
 
     struct Private
     {
         int timerId = 0;
+        QEventLoop *loop = nullptr;
+
         std::chrono::steady_clock::time_point startTime;
-        std::chrono::milliseconds elapsed{0};
-        int timeoutMs = -1;
+        mutable std::chrono::milliseconds elapsed{0};
 
         void stopTimer(QObject *q) {
             if (timerId && q) {
@@ -107,8 +160,9 @@ private:
             }
         }
 
-        void updateElapsedTime() {
-            elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime);
+        void updateElapsedTime() const {
+            elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - startTime);
         }
     };
 
@@ -117,11 +171,10 @@ private:
     int m_capturedIndex = -1;
     bool m_waiting = false;
     bool m_completed = false;
-    QEventLoop::ProcessEventsFlags m_flags = QEventLoop::AllEvents;
 
-    void resetState();
-    bool isCompleted() const noexcept;
-    void processEvents(QEventLoop::ProcessEventsFlags flags);
+    int addMethod(const QObject *sender, const QMetaMethod &signal, const QString &name);
+    bool captureTriggered();
+    void clearTriggered();
 };
 
 #endif // QMULTISIGNALWAITER_H
