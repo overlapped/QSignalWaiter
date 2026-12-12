@@ -8,7 +8,6 @@
 #include <QEventLoop>
 #include <QMetaMethod>
 #include <QObject>
-#include <QPointer>
 
 #include <chrono>
 #include <memory>
@@ -23,16 +22,33 @@ QT_END_NAMESPACE
  *
  * Ожидание реализовано через QEventLoop::exec(), поэтому объект должен
  * использоваться в потоке, в котором работает цикл обработки событий
- * (обычно главный поток QCoreApplication).
+ * (обычно главный поток QCoreApplication). wait() обязан вызываться из
+ * потока, которому принадлежит объект.
  *
  * @note Объект нельзя уничтожать, пока выполняется wait().
  */
-class QSIGNALWAITER_EXPORT QSignalWaiter : public QObject
+class QSIGNALWAITER_EXPORT QSignalWaiter // NOLINT(cppcoreguidelines-special-member-functions)
+    : public QObject
 {
     Q_OBJECT
     Q_DISABLE_COPY(QSignalWaiter)
 
 public:
+    /**
+     * @brief Причина завершения wait().
+     */
+    enum class WaitStatus
+    {
+        NotStarted,      ///< wait() ещё не вызывался.
+        Waiting,         ///< Ожидание выполняется.
+        Signal,          ///< Сигнал получен.
+        Timeout,         ///< Истёк таймаут.
+        Canceled,        ///< Ожидание отменено через cancelWait().
+        SenderDestroyed, ///< Отправитель уничтожен.
+        Invalid          ///< Некорректные параметры или окружение.
+    };
+    Q_ENUM(WaitStatus)
+
     /**
      * @brief Подключается к сигналу по указателю на член-функцию.
      * @tparam Sender Класс-отправитель, наследник QObject.
@@ -43,32 +59,10 @@ public:
     template<typename Sender, typename Signal,
              std::enable_if_t<std::is_member_function_pointer_v<Signal>, bool> = true>
     QSignalWaiter(Sender *sender, Signal signal)
-        : QObject(nullptr)
-        , d_ptr(std::make_unique<Private>())
+        : QSignalWaiter(sender, QMetaMethod::fromSignal(signal), InternalTag{})
     {
         static_assert(std::is_member_function_pointer_v<Signal>,
                       "Signal must be a member function pointer");
-
-        if (!sender) {
-            qWarning() << "QSignalWaiter: sender is null";
-            return;
-        }
-
-        d_ptr->sender = sender;
-        d_ptr->signalSignature = QMetaMethod::fromSignal(signal).methodSignature();
-
-        const auto connection = QObject::connect(sender, signal, this, &QSignalWaiter::signalCaught);
-        if (!connection) {
-            qWarning() << "QSignalWaiter: failed to connect to signal" << d_ptr->signalSignature;
-            return;
-        }
-
-        // Следим за разрушением отправителя
-        d_ptr->destroyedConnection = QObject::connect(sender, &QObject::destroyed,
-                                                     this, &QSignalWaiter::senderDestroyed);
-        if (!d_ptr->destroyedConnection) {
-            qWarning() << "QSignalWaiter: failed to connect destroyed() signal";
-        }
     }
 
     /**
@@ -78,6 +72,7 @@ public:
      */
     QSignalWaiter(const QObject *sender, const char *signal);
 
+    /// @brief Уничтожает waiter и отключает все соединения.
     ~QSignalWaiter() override;
 
     /**
@@ -89,8 +84,7 @@ public:
      * @return true, если сигнал получен до таймаута.
      */
     template<typename Sender, typename Signal>
-    static bool wait(Sender *sender, Signal signal,
-                     int msec = -1,
+    static bool wait(Sender *sender, Signal signal, int msec = -1,
                      QEventLoop::ProcessEventsFlags flags = QEventLoop::AllEvents)
     {
         QSignalWaiter waiter(sender, signal);
@@ -105,63 +99,45 @@ public:
      */
     bool wait(int msec = -1, QEventLoop::ProcessEventsFlags flags = QEventLoop::AllEvents);
 
+    /// @return Причина завершения последнего wait().
+    [[nodiscard]] WaitStatus waitStatus() const noexcept;
+
     /// @return true, если последний wait() завершился получением сигнала.
-    bool hasCapturedSignal() const noexcept;
+    [[nodiscard]] bool hasCapturedSignal() const noexcept;
 
     /// @return Сигнатура сигнала, полученного в последнем wait().
-    QByteArray capturedSignalSignature() const noexcept;
+    [[nodiscard]] QByteArray capturedSignalSignature() const noexcept;
 
     /// @return Время ожидания, прошедшее с начала последнего wait().
-    std::chrono::milliseconds elapsedTime() const noexcept;
+    [[nodiscard]] std::chrono::milliseconds elapsedTime() const noexcept;
 
-public Q_SLOTS:
+public Q_SLOTS: // NOLINT(readability-redundant-access-specifiers)
+    /// @brief Внутренний слот: фиксирует получение сигнала.
     void signalCaught();
+
+    /// @brief Отменяет текущее ожидание, если оно выполняется.
     void cancelWait();
+
+    /// @brief Внутренний слот: обрабатывает уничтожение отправителя.
     void senderDestroyed();
 
 protected:
+    /// @brief Обрабатывает истечение таймера ожидания.
+    /// @param event Событие таймера.
     void timerEvent(QTimerEvent *event) override;
 
 private:
-    struct Private
+    struct Private;
+    struct InternalTag
     {
-        bool ready = false;
-        bool emitted = false;
-        bool timeout = false;
-        bool waiting = false;
-        bool destroyed = false;
-
-        int timerId = 0;
-        QByteArray signalSignature;
-        QByteArray capturedSignal;
-
-        QMetaObject::Connection destroyedConnection;
-        QPointer<const QObject> sender;
-        QEventLoop *loop = nullptr;
-
-        std::chrono::steady_clock::time_point startTime;
-        mutable std::chrono::milliseconds elapsed{0};
-
-        void stopTimer(QObject *q) {
-            if (timerId && q) {
-                q->killTimer(timerId);
-                timerId = 0;
-            }
-
-            waiting = false;
-        }
-
-        void updateElapsedTime() const {
-            if (waiting) {
-                elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - startTime);
-            }
-        }
     };
 
-    std::unique_ptr<Private> d_ptr;
+    QSignalWaiter(const QObject *sender, const QMetaMethod &signal, InternalTag tag);
 
-    void init(const QObject *sender, const QMetaMethod &signal);
+    std::unique_ptr<Private> m_dPtr;
+
+    void initFromSignal(const QObject *sender, const QMetaMethod &signal);
+    void finishWait(WaitStatus status);
     void stopTimer();
 };
 

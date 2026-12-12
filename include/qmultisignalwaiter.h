@@ -7,69 +7,49 @@
 #include <QEventLoop>
 #include <QMetaMethod>
 #include <QObject>
-#include <QPointer>
 
-#include <chrono>
 #include <memory>
 #include <type_traits>
-#include <vector>
-
-namespace QSignalWaiterPrivate {
-
-/**
- * @brief Внутренний обработчик одного подключенного сигнала.
- *
- * Хранит текущий индекс записи и пересылает уведомления в QMultiSignalWaiter.
- * Индекс обновляется при удалении записей, поэтому обработчик всегда
- * сообщает актуальную позицию.
- */
-class QSIGNALWAITER_EXPORT SignalHandler : public QObject
-{
-    Q_OBJECT
-
-public:
-    /**
-     * @param index Начальный индекс записи в QMultiSignalWaiter.
-     * @param parent Родительский объект (обычно не используется).
-     */
-    explicit SignalHandler(int index, QObject *parent = nullptr)
-        : QObject(parent)
-        , m_index(index)
-    {
-    }
-
-    void setIndex(int index) { m_index = index; }
-    int index() const noexcept { return m_index; }
-
-signals:
-    void triggered(int index);
-    void senderDestroyed(int index);
-
-public Q_SLOTS:
-    void onSignal() { emit triggered(m_index); }
-    void onSenderDestroyed() { emit senderDestroyed(m_index); }
-
-private:
-    int m_index = -1;
-};
-
-} // namespace QSignalWaiterPrivate
 
 /**
  * @brief Синхронно ожидает первый из группы сигналов или таймаут.
  *
  * Ожидание реализовано через QEventLoop::exec(), поэтому объект должен
  * использоваться в потоке, в котором работает цикл обработки событий.
+ * wait() обязан вызываться из потока, которому принадлежит объект.
  *
  * @note Объект нельзя уничтожать, пока выполняется wait().
  */
-class QSIGNALWAITER_EXPORT QMultiSignalWaiter : public QObject
+class QSIGNALWAITER_EXPORT QMultiSignalWaiter // NOLINT(cppcoreguidelines-special-member-functions)
+    : public QObject
 {
     Q_OBJECT
     Q_DISABLE_COPY(QMultiSignalWaiter)
 
 public:
+    /**
+     * @brief Причина завершения wait().
+     */
+    enum class WaitStatus
+    {
+        NotStarted,      ///< wait() ещё не вызывался.
+        Waiting,         ///< Ожидание выполняется.
+        Signal,          ///< Получен один из сигналов.
+        Timeout,         ///< Истёк таймаут или проверка wait(0) не дала результата.
+        Canceled,        ///< Ожидание отменено через cancelWait().
+        SenderDestroyed, ///< Один из отправителей уничтожен.
+        NoSignals,       ///< Не зарегистрировано ни одного сигнала.
+        Invalid          ///< Некорректные параметры или окружение.
+    };
+    Q_ENUM(WaitStatus)
+
+    /**
+     * @brief Создает waiter.
+     * @param parent Родительский QObject.
+     */
     explicit QMultiSignalWaiter(QObject *parent = nullptr);
+
+    /// @brief Уничтожает waiter и отключает все сигналы.
     ~QMultiSignalWaiter() override;
 
     /**
@@ -107,6 +87,7 @@ public:
 
     /**
      * @brief Удаляет запись по индексу; индексы оставшихся записей сдвигаются.
+     * @param index Индекс удаляемой записи.
      */
     void remove(int index);
 
@@ -121,60 +102,51 @@ public:
      */
     int wait(int msec = -1, QEventLoop::ProcessEventsFlags flags = QEventLoop::AllEvents);
 
-    bool hasCapturedSignal() const noexcept;
-    int capturedIndex() const noexcept;
-    QString capturedName() const noexcept;
-    int count() const noexcept;
-    bool isWaiting() const noexcept;
+    /// @return Причина завершения последнего wait().
+    [[nodiscard]] WaitStatus waitStatus() const noexcept;
 
-public Q_SLOTS:
+    /// @return true, если последний wait() завершился получением сигнала.
+    [[nodiscard]] bool hasCapturedSignal() const noexcept;
+
+    /// @return Индекс сработавшей записи или -1.
+    [[nodiscard]] int capturedIndex() const noexcept;
+
+    /// @return Имя сработавшей записи или пустую строку.
+    [[nodiscard]] QString capturedName() const noexcept;
+
+    /// @return Количество зарегистрированных сигналов.
+    [[nodiscard]] int count() const noexcept;
+
+    /// @return true, если выполняется wait().
+    [[nodiscard]] bool isWaiting() const noexcept;
+
+public Q_SLOTS: // NOLINT(readability-redundant-access-specifiers)
+    /// @brief Отменяет текущее ожидание, если оно выполняется.
     void cancelWait();
+
+    /**
+     * @brief Внутренний слот: обрабатывает полученный сигнал.
+     * @param index Индекс записи, которой принадлежит сигнал.
+     */
     void onSignalReceived(int index);
+
+    /**
+     * @brief Внутренний слот: обрабатывает уничтожение отправителя.
+     * @param index Индекс записи, которой принадлежит отправитель.
+     */
     void onSenderDestroyed(int index);
 
 protected:
+    /// @brief Обрабатывает истечение таймера ожидания.
+    /// @param event Событие таймера.
     void timerEvent(QTimerEvent *event) override;
 
 private:
-    struct Entry
-    {
-        std::unique_ptr<QSignalWaiterPrivate::SignalHandler> handler;
-        QMetaObject::Connection connection;
-        QString name;
-        QPointer<const QObject> sender;
-        bool triggered = false;
-    };
+    struct Private;
 
-    struct Private
-    {
-        int timerId = 0;
-        QEventLoop *loop = nullptr;
-
-        std::chrono::steady_clock::time_point startTime;
-        mutable std::chrono::milliseconds elapsed{0};
-
-        void stopTimer(QObject *q) {
-            if (timerId && q) {
-                q->killTimer(timerId);
-                timerId = 0;
-            }
-        }
-
-        void updateElapsedTime() const {
-            elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - startTime);
-        }
-    };
-
-    std::unique_ptr<Private> d_ptr;
-    std::vector<Entry> m_entries;
-    int m_capturedIndex = -1;
-    bool m_waiting = false;
-    bool m_completed = false;
+    std::unique_ptr<Private> m_dPtr;
 
     int addMethod(const QObject *sender, const QMetaMethod &signal, const QString &name);
-    bool captureTriggered();
-    void clearTriggered();
 };
 
 #endif // QMULTISIGNALWAITER_H
